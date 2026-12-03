@@ -15,3 +15,4 @@ agent_memory/
 capstone_memory/
 out/
 *.jsonl
+'ncapstone_1_research/capstone_memory/;nagent_memory/'n

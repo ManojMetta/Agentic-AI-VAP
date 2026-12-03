@@ -20,18 +20,15 @@ def list_dir(workdir: Path, directory: str = ".") -> dict:
         return {"ok": False, "error": type(exc).__name__, "detail": str(exc)}
 
 
+
 def read_telemetry(workdir: Path, filepath: str) -> dict:
+    target = (workdir / filepath).resolve()
+
+    # Prevent access outside the workspace.
+    if workdir.resolve() not in target.parents:
+        raise PermissionError("Path outside workspace.")
+
     try:
-        target = (workdir / filepath).resolve()
-
-        # Prevent access outside the workspace
-        if workdir.resolve() not in target.parents:
-            return {
-                "ok": False,
-                "error": "PermissionError",
-                "detail": "Path outside workspace."
-            }
-
         if not target.is_file():
             data_dir = workdir / "data"
             hints = sorted(
@@ -58,8 +55,6 @@ def read_telemetry(workdir: Path, filepath: str) -> dict:
         quarantined = []
 
         for idx, row in enumerate(raw):
-
-            # Validate node ID
             if (
                 not isinstance(row, dict)
                 or not isinstance(row.get("node_id"), str)
@@ -71,7 +66,6 @@ def read_telemetry(workdir: Path, filepath: str) -> dict:
                 })
                 continue
 
-            # Validate sensor readings
             vals = [
                 row.get("bus_v", 0),
                 row.get("vds_peak_v", 0),
@@ -100,7 +94,13 @@ def read_telemetry(workdir: Path, filepath: str) -> dict:
             "quarantined": quarantined
         }
 
-    except Exception as exc:
+    except json.JSONDecodeError as exc:
+        return {
+            "ok": False,
+            "error": "JSONDecodeError",
+            "detail": str(exc)
+        }
+    except OSError as exc:
         return {
             "ok": False,
             "error": type(exc).__name__,

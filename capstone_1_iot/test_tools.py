@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import json
 import shutil
 from pathlib import Path
@@ -73,8 +74,13 @@ def test_read_telemetry_rejects_wrong_json_root(tmp_path: Path):
 
 def test_path_escape_is_rejected(tmp_path: Path):
     assert list_dir(tmp_path, "../../")["ok"] is False
-    assert read_telemetry(tmp_path, "../../outside.json")["ok"] is False
-    assert write_report(tmp_path, "../../outside.md", "test")["ok"] is False
+
+    with pytest.raises(PermissionError):
+        read_telemetry(tmp_path, "../../.env")
+
+    assert write_report(
+        tmp_path, "../../outside.md", "test"
+    )["ok"] is False
 
 
 def test_custom_tools():
