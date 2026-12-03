@@ -36,8 +36,15 @@ def _llm_decide(goal: str, trace: list[dict], precedents: list[dict]) -> dict:
                 "content": (
                     "Output ONLY a single raw JSON object starting with '{' and ending with '}'. "
                     "Never write text outside JSON. "
-                    'Schema: {"thought": "...", "tool": "list_dir|read_telemetry|query_specs|write_report|FINAL_ANSWER", "args": {...}}. '
-                    "Tools: list_dir(directory), read_telemetry(filepath), query_specs(query_text), write_report(filepath, content), FINAL_ANSWER(). "
+                    'Schema: {"thought": "...", "tool": "list_dir|read_telemetry|query_specs|write_report|compute_mosfet_power_loss|rank_maintenance_priority|FINAL_ANSWER", "args": {...}}. '
+                    "Tools: "
+                    "list_dir(directory), "
+                    "read_telemetry(filepath), "
+                    "query_specs(query_text), "
+                    "write_report(filepath, content), "
+                    "compute_mosfet_power_loss(id_a, rds_ohm, ta_c, r_theta_ja), "
+                    "rank_maintenance_priority(records), "
+                    "FINAL_ANSWER(). "
                     "Use relative workspace paths (e.g. 'data', 'out/iot_report.md') and keep report under 150 words."
                 ),
             },
@@ -78,32 +85,126 @@ def _mock_decide(step: int, trace: list[dict], precedents: list[dict], telemetry
     last_obs = trace[-1]["observation"] if trace else {}
 
     if warm and step == 1:
-        return {"thought": "Recalled AAR precedent: read data telemetry directly.", "tool": "read_telemetry", "args": {"filepath": telemetry_rel}}
+        return {
+            "thought": "Recalled AAR precedent: read data telemetry directly.",
+            "tool": "read_telemetry",
+            "args": {"filepath": telemetry_rel}
+        }
+
     if not warm:
         if step == 1:
-            return {"thought": "Try default telemetry filename.", "tool": "read_telemetry", "args": {"filepath": "missing_fleet.json"}}
+            return {
+                "thought": "Try default telemetry filename.",
+                "tool": "read_telemetry",
+                "args": {"filepath": "missing_fleet.json"}
+            }
+
         if step == 2 and not last_obs.get("ok"):
-            return {"thought": "Recover from FileNotFoundError by listing data/.", "tool": "list_dir", "args": {"directory": "data"}}
+            return {
+                "thought": "Recover from FileNotFoundError by listing data/.",
+                "tool": "list_dir",
+                "args": {"directory": "data"}
+            }
+
         if step == 3:
             entries = [e for e in last_obs.get("entries", []) if e.endswith(".json")]
-            target = telemetry_rel if (telemetry_rel != "data/fleet_telemetry.json") else f"data/{entries[0]}" if entries else telemetry_rel
-            return {"thought": f"Inspect discovered file {target}.", "tool": "read_telemetry", "args": {"filepath": target}}
+            target = telemetry_rel if telemetry_rel != "data/fleet_telemetry.json" else (
+                f"data/{entries[0]}" if entries else telemetry_rel
+            )
+            return {
+                "thought": f"Inspect discovered file {target}.",
+                "tool": "read_telemetry",
+                "args": {"filepath": target}
+            }
 
-    # Query domain spec and write clean Markdown report
-    telemetry_step = next((r["observation"] for r in reversed(trace) if r["tool"] == "read_telemetry" and r["observation"].get("ok")), {})
+    # Retrieve successfully read telemetry
+    telemetry_step = next(
+        (
+            r["observation"]
+            for r in reversed(trace)
+            if r["tool"] == "read_telemetry" and r["observation"].get("ok")
+        ),
+        {}
+    )
+
     records = telemetry_step.get("records", [])
     quarantined = telemetry_step.get("quarantined", [])
-    if step <= (2 if warm else 4) and not any(r["tool"] == "query_specs" for r in trace):
-        return {"thought": "Check IRF540N Vds & thermal limits from Chroma specs.", "tool": "query_specs", "args": {"query_text": "MOSFET max Vds and enclosure temperature"}}
 
-    faults = [r["node_id"] for r in records if r.get("vds_peak_v", 0) > 100 or r.get("temp_c", 0) > 85 or r.get("bus_v", 24) < 18]
+    # Consult hardware specifications
+    if not any(r["tool"] == "query_specs" for r in trace):
+        return {
+            "thought": "Check IRF540N voltage and thermal limits from hardware specifications.",
+            "tool": "query_specs",
+            "args": {"query_text": "MOSFET max Vds and enclosure temperature"}
+        }
+
+    # Rank all valid nodes by maintenance priority
+    if not any(r["tool"] == "rank_maintenance_priority" for r in trace):
+        return {
+            "thought": "Rank fleet nodes using voltage, temperature and supply-voltage severity.",
+            "tool": "rank_maintenance_priority",
+            "args": {"records": records}
+        }
+
+    # Retrieve the ranking result
+    ranking_step = next(
+        (
+            r["observation"]
+            for r in reversed(trace)
+            if r["tool"] == "rank_maintenance_priority"
+        ),
+        {}
+    )
+
+    rankings = ranking_step.get("rankings", [])
+
+    critical_nodes = [
+        item["node_id"] for item in rankings
+        if item.get("priority") == "CRITICAL"
+    ]
+
+    warning_nodes = [
+        item["node_id"] for item in rankings
+        if item.get("priority") == "WARNING"
+    ]
+
+    nominal_count = sum(
+        1 for item in rankings
+        if item.get("priority") == "NOMINAL"
+    )
+
+    # Detect nodes crossing the main fault limits
+    faults = [
+        r["node_id"]
+        for r in records
+        if r.get("vds_peak_v", 0) > 100
+        or r.get("temp_c", 0) > 85
+        or r.get("bus_v", 24) < 18
+    ]
+
     report = (
         "# IoT Fleet Fault Diagnosis Report\n\n"
         f"- **Valid Nodes Analyzed**: {len(records)}\n"
         f"- **Quarantined Corrupt Rows**: {len(quarantined)}\n"
-        f"- **Fault Nodes Detected**: {', '.join(faults) if faults else 'None'}\n"
+        f"- **Fault Nodes Detected**: {', '.join(faults) if faults else 'None'}\n\n"
+        "## Maintenance Priority\n\n"
+        f"- **CRITICAL**: {', '.join(critical_nodes) if critical_nodes else 'None'}\n"
+        f"- **WARNING**: {', '.join(warning_nodes) if warning_nodes else 'None'}\n"
+        f"- **NOMINAL Nodes**: {nominal_count}\n\n"
+        "## Diagnostic Rules\n\n"
+        "- Critical fault: VDS above 100 V, temperature above 85 C, or bus voltage below 18 V.\n"
+        "- Warning: VDS above the 85 V design target but not above 100 V.\n"
+        "- Nodes are ranked using a deterministic severity score.\n"
     )
-    return {"thought": "Generate final IoT diagnostic Markdown report.", "tool": "write_report", "args": {"filepath": "out/iot_report.md", "content": report}}
+
+    return {
+        "thought": "Generate final diagnostic report with fault detection and maintenance priorities.",
+        "tool": "write_report",
+        "args": {
+            "filepath": "out/iot_report.md",
+            "content": report
+        }
+    }
 
 
 def run_agent(
